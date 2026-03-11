@@ -1,0 +1,532 @@
+\documentclass[12pt,a4paper]{ctexart}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    urlcolor=blue,
+    citecolor=blue
+}
+
+\title{Project Report on Incremental Human-Class Recognition with ResNet50 and an Isolated LoRA Head\\
+\large An Implementation Analysis Template Based on the Current Project Structure}
+\author{Editable LaTeX Draft}
+\date{March 10, 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Project Goal and Code Structure Overview}
+
+The goal of this project is to add a new class, ``human,'' to an ImageNet-pretrained ResNet50 while preserving its recognition ability on the original $1000$ old classes. This is achieved by training only a lightweight incremental head instead of fine-tuning the full network.
+
+Based on the current codebase, the core scripts can be grouped into four categories:
+
+\begin{itemize}[leftmargin=2em]
+    \item \texttt{prepare\_train\_data.py}: uniformly samples a streaming subset from HuggingFace \texttt{ILSVRC/imagenet-1k} to build the old-class negative subset used for training and validation.
+    \item \texttt{PrepareData.py}: a backup data-preparation script that generates \texttt{train.csv}, \texttt{val.csv}, and \texttt{test.csv}.
+    \item \texttt{Train.py}: the actual training script currently used in the project; it re-splits data, builds the model, trains, saves checkpoints, and runs testing.
+    \item \texttt{test\_all.py}: the actual full evaluation script; it reports human recall, human precision, non-human accuracy, and overall accuracy on the test set, and can further refine false positives with YOLOv8.
+\end{itemize}
+
+It is important to state explicitly that \textbf{the training and testing pipeline currently uses the \texttt{build\_splits()} logic inside \texttt{Train.py}, not the CSV splits exported by \texttt{PrepareData.py}.} In other words, \texttt{PrepareData.py} behaves more like a backup or earlier-version data processing script, while the actual split generation is performed again inside \texttt{Train.py}.
+
+\section{Data Sources and Label Design in the Current Project}
+
+\subsection{Data Sources}
+
+According to the current project directory and script configuration, the data consists of two parts:
+
+\begin{enumerate}[leftmargin=2em]
+    \item \textbf{Positive samples of the new class (human)}: from \texttt{Data1/SD\_HUMAN}.
+    \item \textbf{Negative samples from old classes (ImageNet old classes)}: with separate sources for the training/validation stage and the testing stage.
+\end{enumerate}
+
+The current code uses the following configuration:
+\begin{itemize}[leftmargin=2em]
+    \item human image directory: \texttt{Data1/SD\_HUMAN}
+    \item training/validation negative-sample CSV: \texttt{Data1/imagenet\_hf\_10k.csv}
+    \item testing negative-sample image directory: \texttt{Data1/ILSVRC2012\_img\_val}
+    \item testing negative-sample label file: \texttt{imagenet\_val\_labels.csv}
+\end{itemize}
+
+\subsection{Actual Data Scale}
+
+Based on the files currently present in the project:
+
+\begin{table}[H]
+\centering
+\caption{Key dataset sizes in the current project}
+\begin{tabular}{lcc}
+\toprule
+Data source & Count & Description \\
+\midrule
+\texttt{Data1/SD\_HUMAN} & 888 & total number of human positive samples \\
+\texttt{Data1/imagenet\_hf\_10k.csv} & 10000 & total number of old-class negative samples used for training/validation \\
+\texttt{imagenet\_val\_labels.csv} & 50000 & total number of old-class ImageNet val samples used for testing \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Label Encoding}
+
+The current project defines the label space as:
+\begin{itemize}[leftmargin=2em]
+    \item old-class labels: $0 \sim 999$
+    \item new human-class label: $1000$
+\end{itemize}
+
+Therefore, the final output dimension is:
+\begin{equation}
+1000 + 1 = 1001.
+\end{equation}
+
+The advantage of this design is that the old classes preserve the original ImageNet semantic indices, while the new human class is appended as an extra label at the end without altering the indexing structure of the pretrained classifier head.
+
+\section{Analysis of the Data Preparation Pipeline}
+
+\subsection{Role of \texttt{prepare\_train\_data.py}}
+
+\texttt{prepare\_train\_data.py} is designed to perform \textbf{uniform streaming sampling} from the official ImageNet-1k training split on HuggingFace. Its key settings are:
+
+\begin{itemize}[leftmargin=2em]
+    \item dataset: \texttt{ILSVRC/imagenet-1k}
+    \item split：\texttt{train}
+    \item samples per class: default $10$
+    \item total samples: $1000 \times 10 = 10000$
+\end{itemize}
+
+The script works as follows:
+
+\begin{enumerate}[leftmargin=2em]
+    \item It reads the ImageNet-1k training split with \texttt{load\_dataset(..., streaming=True)}.
+    \item It retrieves the label-name mapping \texttt{label\_names} from dataset features.
+    \item It maintains a cache for each class until $10$ images are collected for every class.
+    \item After sampling, it saves images to
+    \[
+    \texttt{Data1/imagenet\_hf\_10k/<class\_name>/xxxx.jpg}
+    \]
+    \item It also writes a CSV file \texttt{Data1/imagenet\_hf\_10k.csv}, where each row has the format \texttt{(path, label)}.
+\end{enumerate}
+
+Therefore, this script solves the problem of \textbf{building a class-balanced old-class negative training subset with low storage overhead.}
+
+\subsection{Role of \texttt{PrepareData.py}}
+
+\texttt{PrepareData.py} follows a noticeably different strategy from \texttt{Train.py}. It:
+
+\begin{enumerate}[leftmargin=2em]
+    \item reads human images from \texttt{Data1/SD\_HUMAN} as positive samples;
+    \item reads \texttt{Data1/ILSVRC2012\_img\_val} and \texttt{imagenet\_val\_labels.csv}, then uniformly samples negative samples from ImageNet val, with a default total of $5000$ images;
+    \item splits positive and negative samples into train/val/test according to $70\%/15\%/15\%$;
+    \item exports \texttt{Data1/prepared/train.csv}, \texttt{val.csv}, and \texttt{test.csv}.
+\end{enumerate}
+
+In other words, the strategy of \texttt{PrepareData.py} is:
+\begin{itemize}[leftmargin=2em]
+    \item train, validation, and test all come from ``human + an ImageNet val subset'';
+    \item the total number of negative samples is smaller, and they are sampled from the val set.
+\end{itemize}
+
+However, in the current project, \textbf{this script is not directly used by \texttt{Train.py}.}
+
+\subsection{Data Splitting Logic Actually Used in Training}
+
+The actual training split is generated by \texttt{build\_splits(cfg)} inside \texttt{Train.py}. The logic is as follows.
+
+\subsubsection{Positive-Sample Split}
+
+All valid images in \texttt{Data1/SD\_HUMAN} are collected, shuffled with a fixed random seed, and split according to
+\[
+70\% : 15\% : 15\%
+\]
+into train, val, and test.
+
+Since the total number of human samples is $888$, we obtain:
+\begin{align}
+N_{\text{human, train}} &= \lfloor 888 \times 0.70 \rfloor = 622, \\
+N_{\text{human, val}}   &= \lfloor 888 \times 0.15 \rfloor = 133, \\
+N_{\text{human, test}}  &= 888 - 622 - 133 = 133.
+\end{align}
+
+\subsubsection{Training/Validation Negative-Sample Split}
+
+\texttt{Data1/imagenet\_hf\_10k.csv} is loaded as the old-class sample pool, shuffled, and split with the same ratios:
+\begin{align}
+N_{\text{neg, train}} &= \lfloor 10000 \times 0.70 \rfloor = 7000, \\
+N_{\text{neg, val}}   &= \lfloor 10000 \times 0.15 \rfloor = 1500.
+\end{align}
+
+Note that \textbf{this part does not explicitly generate a test split.} The training and validation stages only use the 10k old-class samples obtained from HuggingFace streaming sampling.
+
+\subsubsection{Construction of Test Negatives}
+
+During testing, the script does not use the remainder of \texttt{imagenet\_hf\_10k.csv}. Instead, it reloads the \textbf{full ImageNet val 50K} as the old-class test set. The specific process is:
+
+\begin{enumerate}[leftmargin=2em]
+    \item read \texttt{imagenet\_val\_labels.csv};
+    \item extract all \texttt{synset} values and sort them to build the mapping
+    \[
+    \texttt{synset} \rightarrow \texttt{class index}
+    \]
+    \item map every validation image in \texttt{Data1/ILSVRC2012\_img\_val} to an old-class label in $0\sim999$.
+\end{enumerate}
+
+Therefore, the number of old-class test samples is:
+\begin{equation}
+N_{\text{neg, test}} = 50000.
+\end{equation}
+
+\subsubsection{Final Dataset Split Sizes}
+
+Combining the three parts above, the dataset split \textbf{actually used} in the current project is:
+
+\begin{table}[H]
+\centering
+\caption{Actual train/val/test split sizes}
+\begin{tabular}{lccc}
+\toprule
+Split & Human positives & Old-class negatives & Total \\
+\midrule
+Train & 622 & 7000 & 7622 \\
+Val   & 133 & 1500 & 1633 \\
+Test  & 133 & 50000 & 50133 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Characteristics and Implications of This Data Design}
+
+This design has several notable characteristics:
+
+\begin{enumerate}[leftmargin=2em]
+    \item \textbf{The sources of old classes differ between training and testing.} Training/validation old classes come from a 10k ImageNet-train subset sampled from HuggingFace, while testing old classes come from the full official 50k ImageNet val set.
+    \item \textbf{The test set is highly imbalanced.} The test set contains only $133$ human samples but $50000$ non-human samples, so human precision is much more sensitive than human recall.
+    \item \textbf{The testing protocol resembles open-world false-trigger evaluation.} A large number of non-human images are used to examine whether the model incorrectly identifies old-class samples as human.
+    \item \textbf{There is a workflow split between \texttt{PrepareData.py} and \texttt{Train.py}.} If the report states that ``the CSV split comes from \texttt{PrepareData.py},'' it will be inconsistent with the actual training logic.
+\end{enumerate}
+
+\section{Network Architecture Analysis}
+
+\subsection{Overall Structure}
+
+The current model is built on \texttt{torchvision.models.resnet50(weights=IMAGENET1K\_V1)}. That is, the backbone is an ImageNet-1k pretrained ResNet50.
+
+In \texttt{build\_model(cfg)}, model construction has two steps:
+
+\begin{enumerate}[leftmargin=2em]
+    \item first load the pretrained ResNet50 and freeze all parameters:
+    \[
+    \forall \theta \in \Theta_{\text{ResNet50}},\quad \theta.\texttt{requires\_grad}=False
+    \]
+    \item replace the original fully connected layer \texttt{fc} with a custom \texttt{IsolatedLoRAHead}.
+\end{enumerate}
+
+\subsection{Structure of \texttt{IsolatedLoRAHead}}
+
+The core idea of this module is that \textbf{the old-class classification path is fully preserved, while the new class is modeled only through a low-rank incremental branch.}
+
+Let the backbone output feature be
+\begin{equation}
+\mathbf{f} \in \mathbb{R}^{d},
+\end{equation}
+where for ResNet50, typically $d=2048$.
+
+The original classifier head is a frozen linear layer:
+\begin{equation}
+\mathbf{z}_{old} = W_{old}\mathbf{f},
+\qquad
+\mathbf{z}_{old} \in \mathbb{R}^{1000}.
+\end{equation}
+
+The new LoRA branch consists of two bias-free linear layers:
+\begin{align}
+\mathbf{h} &= A\mathbf{f},
+\qquad A \in \mathbb{R}^{r \times d}, \\
+\mathbf{z}_{new} &= B\mathbf{h},
+\qquad B \in \mathbb{R}^{1 \times r},
+\end{align}
+where the current code sets the LoRA rank to
+\begin{equation}
+r = 4.
+\end{equation}
+
+The final output is formed by concatenation:
+\begin{equation}
+\mathbf{z} = [\mathbf{z}_{old};\mathbf{z}_{new}] \in \mathbb{R}^{1001}.
+\end{equation}
+
+\subsection{Why It Is Called an ``Isolated'' LoRA Head}
+
+The word ``isolated'' refers to the fact that old-class logits and new-class logits are produced by two completely separate paths.
+
+\begin{itemize}[leftmargin=2em]
+    \item Old-class path: directly uses the frozen original \texttt{fc} layer to output $1000$ logits.
+    \item New-class path: uses only the LoRA low-rank branch to output a single new-class logit.
+\end{itemize}
+
+Therefore, this method \textbf{does not directly modify the weight matrix of the old classifier head}; instead, it appends a new output channel for the new class. This is different from many LoRA implementations that directly apply low-rank updates to the original matrix.
+
+\subsection{Parameter Initialization and Trainable Parameters}
+
+The current code uses the following initialization:
+\begin{itemize}[leftmargin=2em]
+    \item \texttt{lora\_A}: initialized with Kaiming uniform;
+    \item \texttt{lora\_B}: initialized to all zeros.
+\end{itemize}
+
+This means that at the beginning of training:
+\begin{equation}
+\mathbf{z}_{new} \approx \mathbf{0},
+\end{equation}
+the initial model behaves almost exactly like the original ResNet50 on old-class prediction, and only gradually learns a decision boundary for the human class during training.
+
+From the parameter-count perspective, the trainable parameters come only from:
+\begin{equation}
+d \times r + r \times 1 = 2048 \times 4 + 4 = 8196.
+\end{equation}
+
+This shows that the number of newly trainable parameters is extremely small, which matches the design goal of lightweight incremental learning.
+
+\section{Training Logic Analysis}
+
+\subsection{Input Preprocessing}
+
+Different image transforms are used for training and validation.
+
+\subsubsection{Training Transforms}
+
+The training set uses the following data augmentation:
+\begin{itemize}[leftmargin=2em]
+    \item \texttt{RandomResizedCrop(224)}
+    \item \texttt{RandomHorizontalFlip()}
+    \item \texttt{RandomRotation(15)}
+    \item \texttt{ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3)}
+    \item \texttt{ToTensor()}
+    \item ImageNet mean/std normalization
+\end{itemize}
+
+This indicates that the training stage explicitly improves robustness to background variation, scale variation, and color variation for the human class relative to old classes.
+
+\subsubsection{Validation/Test Transforms}
+
+Validation and testing both use standard ImageNet-style preprocessing:
+\begin{itemize}[leftmargin=2em]
+    \item \texttt{Resize(256)}
+    \item \texttt{CenterCrop(224)}
+    \item \texttt{ToTensor()}
+    \item ImageNet mean/std normalization
+\end{itemize}
+
+\subsection{Loss Function}
+
+During training, a standard multi-class cross-entropy loss is applied directly to the $1001$-dimensional output:
+\begin{equation}
+\mathcal{L}_{CE} = - \sum_{c=0}^{1000} y_c \log p_c.
+\end{equation}
+
+where
+\begin{equation}
+\mathbf{p} = \text{softmax}(\mathbf{z}).
+\end{equation}
+
+Since the human class is encoded as class $1000$, training is essentially a joint multi-class problem with ``1000 old classes + 1 new class.''
+
+\subsection{Optimizer and Learning Rate Scheduler}
+
+The current code uses:
+\begin{itemize}[leftmargin=2em]
+    \item optimizer: Adam
+    \item initial learning rate: $10^{-3}$
+    \item number of epochs: $30$
+    \item learning-rate scheduler: CosineAnnealingLR
+\end{itemize}
+
+The optimizer only receives trainable parameters:
+\begin{equation}
+\Theta_{\text{trainable}} = \{A, B\}.
+\end{equation}
+
+\subsection{Model Selection Criterion During Training}
+
+After each epoch, the script does not save the best model according to overall accuracy. Instead, it uses
+\begin{equation}
+\text{Val New(human) Accuracy}
+\end{equation}
+to decide whether to update the best checkpoint.
+
+That is, the model is saved when the validation accuracy on the human class improves:
+\begin{equation}
+\texttt{if new\_acc > best\_new\_acc: save\_ckpt(...)}
+\end{equation}
+
+This implies that the current project prioritizes \textbf{making sure the new human class can be recognized}, rather than optimizing old-class performance first.
+
+\subsection{Evaluation During Training}
+
+The \texttt{evaluate()} function in \texttt{Train.py} computes:
+\begin{itemize}[leftmargin=2em]
+    \item \texttt{new\_acc}: the proportion of human samples correctly predicted as class $1000$;
+    \item \texttt{old\_acc}: the proportion of old-class samples correctly predicted as their exact old-class labels.
+\end{itemize}
+
+The formulas are:
+\begin{align}
+\text{NewAcc} &= \frac{\#\{\hat{y}=1000 \land y=1000\}}{\#\{y=1000\}}, \\
+\text{OldAcc} &= \frac{\#\{\hat{y}=y \land y\in[0,999]\}}{\#\{y\in[0,999]\}}.
+\end{align}
+
+Note that old accuracy here is not simply ``non-human is not predicted as human.'' It is \textbf{strict old-class classification accuracy}. In other words, an old-class sample is counted as correct only if it is classified into its exact ImageNet class.
+
+\section{Testing Logic Analysis}
+
+\subsection{Testing in \texttt{Train.py}}
+
+The \texttt{run\_test()} function in \texttt{Train.py} reuses the same \texttt{evaluate()} function as validation, so it outputs only two metrics:
+\begin{itemize}[leftmargin=2em]
+    \item Test New Class (human) Acc
+    \item Test Old Classes Acc
+\end{itemize}
+
+These two metrics measure:
+\begin{enumerate}[leftmargin=2em]
+    \item whether human samples can be recognized as human;
+    \item whether old-class samples can be recognized as the correct old class.
+\end{enumerate}
+
+\subsection{Testing Objective in \texttt{test\_all.py}}
+
+The objective of \texttt{test\_all.py} is not exactly the same as that of \texttt{Train.py}. It focuses more on a ``human detection'' perspective rather than strict 1000-class old-class classification.
+
+It still uses the same model and the same test set, but the evaluation statistics are redefined as:
+
+\begin{itemize}[leftmargin=2em]
+    \item \textbf{Human Recall}: the proportion of human samples predicted as human;
+    \item \textbf{Human Precision}: among all samples predicted as human, the proportion that are truly human;
+    \item \textbf{Non-human Accuracy}: the proportion of non-human samples that are not misclassified as human;
+    \item \textbf{Overall Accuracy}: the overall proportion of samples satisfying either ``human predicted correctly'' or ``non-human not misclassified as human.''
+\end{itemize}
+
+\subsection{Metric Definitions}
+
+Let:
+\begin{itemize}[leftmargin=2em]
+    \item TP: true human and predicted as human
+    \item FN: true human but predicted as non-human
+    \item FP: true non-human but predicted as human
+    \item TN$^\star$: true non-human and predicted as non-human
+\end{itemize}
+
+Then the metrics in \texttt{test\_all.py} are:
+
+\begin{align}
+\text{Human Recall} &= \frac{TP}{TP + FN}, \\
+\text{Human Precision} &= \frac{TP}{TP + FP}, \\
+\text{Non-human Accuracy} &= \frac{TN^\star}{TN^\star + FP}, \\
+\text{Overall Accuracy} &= \frac{TP + TN^\star}{P + N}.
+\end{align}
+
+The key distinction here is that \textbf{for non-human samples, a prediction is counted as correct as long as the model does not classify it as human; it is not required to classify the sample into the correct old class.}
+
+\subsection{Why the Old-Class Metrics Differ Between \texttt{Train.py} and \texttt{test\_all.py}}
+
+This is one of the most important points to clarify in the report:
+
+\begin{enumerate}[leftmargin=2em]
+    \item \texttt{Train.py} focuses on the \textbf{old-class part of the strict 1001-class multi-class accuracy};
+    \item \texttt{test\_all.py} focuses on the \textbf{control of false human triggers in a human-vs-non-human sense}.
+\end{enumerate}
+
+Therefore, a model may show the following behavior:
+\begin{itemize}[leftmargin=2em]
+    \item old-class Top-1 classification accuracy is not very high;
+    \item but non-human accuracy is high because the model rarely misclassifies old-class samples as human.
+\end{itemize}
+
+These two observations are not contradictory because they measure different capabilities.
+
+\subsection{False-Positive Saving and YOLOv8 Refinement}
+
+If the following command is used:
+\begin{verbatim}
+python test_all.py --save_fp
+\end{verbatim}
+the script copies all samples that are ``actually non-human but predicted as human'' into the specified directory.
+
+Furthermore, if the following command is used:
+\begin{verbatim}
+python test_all.py --save_fp --refine
+\end{verbatim}
+the script performs a second verification step on these false-positive images using a YOLOv8 person detector.
+
+The idea is:
+\begin{itemize}[leftmargin=2em]
+    \item if YOLO detects a person in a false-positive image, then the sample may genuinely contain a person even though its original dataset label still belongs to some old class;
+    \item in that case, the LoRA model predicting it as human is not necessarily completely wrong;
+    \item therefore, the script removes such samples from the FP set and recomputes a refined precision.
+\end{itemize}
+
+Let the number of ``FPs containing a person'' detected by YOLO be $N_{\text{yolo-human}}$, and let the original FP count be $FP$. Then the refined false-positive count is:
+\begin{equation}
+FP_{\text{refined}} = FP - N_{\text{yolo-human}}.
+\end{equation}
+
+The refined precision is then:
+\begin{equation}
+\text{Precision}_{\text{refined}} = \frac{TP}{TP + FP_{\text{refined}}}.
+\end{equation}
+
+Recall remains unchanged because recall depends only on positive samples.
+
+\section{Strengths and Potential Issues of the Current Implementation}
+
+\subsection{Strengths}
+
+\begin{enumerate}[leftmargin=2em]
+    \item \textbf{Parameter efficient.} Only a very small number of LoRA parameters are trained, so the training cost is low.
+    \item \textbf{Stable old-class backbone.} The backbone and old classifier head are completely frozen, making it harder to damage the original ImageNet capability.
+    \item \textbf{Broad test coverage.} Old-class testing uses the full 50K ImageNet val set, which better reflects false-trigger behavior.
+    \item \textbf{Complete evaluation dimensions.} The project reports both strict old-class classification accuracy and human-vs-non-human detection-style metrics.
+\end{enumerate}
+
+\subsection{Potential Issues}
+
+\begin{enumerate}[leftmargin=2em]
+    \item \textbf{Training and testing distributions are inconsistent.} Training negatives come from a 10k ImageNet-train subset, while testing negatives come from the full 50k ImageNet val set.
+    \item \textbf{The class distribution is extremely imbalanced.} In particular, during testing the ratio human:non-human is about $133:50000$, so precision is highly sensitive to even a small number of false positives.
+    \item \textbf{The best model is selected only by human validation accuracy.} This may bias the model toward higher recall while sacrificing old-class stability or precision.
+    \item \textbf{The data-preparation scripts diverge.} The CSVs generated by \texttt{PrepareData.py} are not part of the current main training pipeline, so future maintainers may easily write experimental descriptions that do not match the actual code.
+\end{enumerate}
+
+\section{Summary Paragraphs Ready for a Paper or Course Report}
+
+This project is built on an ImageNet-pretrained ResNet50 and introduces an Isolated LoRA Head that is trained only for the newly added human class. Unlike conventional full fine-tuning, this method freezes both the backbone and the original 1000-class classifier head, and adds the new human class only through a low-rank branch at the output stage. As a result, incremental learning is achieved with a very small number of trainable parameters. In the current implementation, the human class is encoded as class index 1000, giving a final classification space of 1001 classes.
+
+From the data-construction perspective, the project uses human images as positive samples and ImageNet old classes as negative samples. During training and validation, it uses a 10k ImageNet subset obtained by uniform streaming sampling from HuggingFace; during testing, it evaluates on the full 50k ImageNet val set together with the human test split. This design makes the test protocol closer to a real open-world false-trigger scenario, because the model must not only recognize human samples but also avoid misclassifying a large number of non-human images as human.
+
+For evaluation, the project uses two complementary metric sets: one from \texttt{Train.py}, which measures new-class accuracy and strict old-class classification accuracy; and another from \texttt{test\_all.py}, which measures human recall, human precision, non-human accuracy, and overall accuracy. In addition, \texttt{test\_all.py} can save false-positive samples and refine them with YOLOv8 to identify images that may actually contain people, thereby producing a more semantically meaningful refined precision. Overall, the project demonstrates a lightweight, stable, and engineering-friendly solution for incremental new-class recognition.
+
+\section{Recommended Sections to Refine Next}
+
+If you want to refine this report further, the following parts should be prioritized based on your own experimental results:
+
+\begin{enumerate}[leftmargin=2em]
+    \item Add actual training curves, the best epoch, and final test metrics after the ``Training Logic Analysis'' section.
+    \item Add an ablation study after the ``Potential Issues'' section, for example comparing rank=$2/4/8$.
+    \item If the final paper should describe a single consistent pipeline, decide whether to adopt the \texttt{PrepareData.py} version or the \texttt{Train.py} version, and make the code and report consistent.
+    \item If your main goal is human detection rather than strict 1000-class old-class classification, you may introduce a more explicit binary constraint in the training loss or output post-processing.
+\end{enumerate}
+
+\end{document}
